@@ -681,11 +681,12 @@ class TTPlatform(Platform):
                 raise ValueError(
                     "TT speculation serves one sequence, or DFlash block 8 shared verify rounds over 4 or 8 "
                     "sequences (16-sequence serving is non-speculative)")
-            if max_num_seqs != 1 and vllm_config.model_config.max_model_len > 8192:
-                # The drafter, its slot rings and the round candidates fit beside 4 or 8 slots only with the 8K
-                # profile's KV pool; with the 131,072-token pool the first prefill runs out of DRAM.
-                raise ValueError("DFlash shared verify rounds serve contexts up to 8192 tokens; longer multi-user "
-                                 "contexts are non-speculative")
+            max_shared_len = 131072 if (max_num_seqs == 4 and os.environ.get("QWEN36_WEIGHT_PREFETCH") == "none") else 8192
+            if max_num_seqs != 1 and vllm_config.model_config.max_model_len > max_shared_len:
+                raise ValueError(
+                    f"DFlash shared verify rounds serve contexts up to {max_shared_len} tokens for "
+                    f"max_num_seqs={max_num_seqs}; longer multi-user contexts are non-speculative"
+                )
         assert (
             vllm_config.parallel_config.tensor_parallel_size == 1
             and vllm_config.parallel_config.pipeline_parallel_size == 1
