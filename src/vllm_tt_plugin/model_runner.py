@@ -310,7 +310,9 @@ class TTModelRunner:
         )
         sampled_mtp = getattr(self.model, "sampled_mtp_available", None)
         self.supports_sampled_speculation = bool(
-            self.supports_exact_device_sampling and sampled_mtp is not None and sampled_mtp()
+            (self.supports_exact_device_sampling or capabilities.get("supports_sampled_speculation", False))
+            and sampled_mtp is not None
+            and sampled_mtp()
         )
 
     def get_supported_generation_tasks(self) -> list[GenerationTask]:
@@ -1447,8 +1449,22 @@ class TTModelRunner:
 
         state = self.requests[req_id]
         params = state.sampling_params
-        if not device_eligible(params, len(state.output_token_ids)):
-            return None
+        if self.supports_exact_device_sampling:
+            if not device_eligible(params, len(state.output_token_ids)):
+                return None
+        else:
+            # Host exact sampled MTP-1 (Qwen4 J2/J3): supports any top_k (incl. <=0 pure top_p)
+            # and monotone/exact penalties, while excluding logprobs/grammar/logit_bias/min_tokens.
+            if params.logprobs is not None or params.prompt_logprobs is not None:
+                return None
+            if params.allowed_token_ids or params.bad_words_token_ids or params.logit_bias:
+                return None
+            if params.min_tokens and len(state.output_token_ids) < params.min_tokens:
+                return None
+            if getattr(params, "structured_outputs", None) is not None or getattr(params, "guided_decoding", None) is not None:
+                return None
+            if getattr(params, "logits_processors", None):
+                return None
         owner = self._exact_owners.get(req_id)
         if owner is None or owner[0] is not state:
             # A history owner per request lifetime (an aborted and resubmitted id gets a new one). Unseeded
@@ -3309,11 +3325,6 @@ class TTModelRunner:
 
                 grammar_bitmask = model_input.grammar_bitmask[dp_rank]
 
-                if grammar_bitmask is not None:
-                    # match shape of logits, which are now unpadded on batch dim
-                    grammar_bitmask = grammar_bitmask[:sz, :]
-                    self.apply_grammar_bitmask(logits, grammar_bitmask)
-
                 # Extract sampling params for this DP rank from concatenated
                 # tensors.
                 assert isinstance(sampling_params.temperature, torch.Tensor)
@@ -3343,90 +3354,134 @@ class TTModelRunner:
                     and (repetition_penalty == 1.0).all().item()
                 )
 
-                # Output history as list[list[int]] (filter TT -1 padding).
-                output_token_ids: list[list[int]] = []
-                if model_input.output_tokens is not None:
-                    output_tokens = _take(model_input.output_tokens)
-                    for i in range(sz):
-                        output_tokens_i = output_tokens[i].tolist()
-                        output_token_ids.append(
-                            [tok for tok in output_tokens_i if tok != -1]
-                        )
-                else:
-                    output_token_ids = [[] for _ in range(sz)]
-
-                # Prompt tokens for penalties: must be int64 and padded with a
-                # valid index (vocab_size), not TT's -1 sentinel.
-                prompt_token_ids: torch.Tensor | None = None
-                if not no_penalties:
-                    if model_input.prompt_tokens is not None:
-                        prompt_token_ids = _take(model_input.prompt_tokens).to(
-                            torch.int64
-                        )
-                        prompt_token_ids = prompt_token_ids.masked_fill(
-                            prompt_token_ids == -1, self.vocab_size
-                        )
-                    elif not is_decode:
-                        prompt_token_ids = model_input.input_tokens[
-                            start : start + sz
-                        ].to(torch.int64)
-                        assert model_input.prompt_lens is not None
-                        prompt_lens_t = torch.as_tensor(
-                            model_input.prompt_lens[start : start + sz],
-                            dtype=torch.int64,
-                        )
-                        positions = torch.arange(
-                            prompt_token_ids.shape[1],
-                        ).unsqueeze(0)
-                        pad_mask = positions >= prompt_lens_t.unsqueeze(1)
-                        prompt_token_ids = prompt_token_ids.masked_fill(
-                            pad_mask, self.vocab_size
-                        )
-
-                # Get host-only sampling params from model_input
-                # (per-rank lists).
-                # These are populated for both DP and non-DP cases.
+                # Fast exact top-K host sampling path (avoids 248K CPU sort/softmax ~13.5 ms)
                 rank_max_num_logprobs = model_input.max_num_logprobs[dp_rank]
-                allowed_token_ids_mask = model_input.allowed_token_ids_mask_list[  # noqa: E501
-                    dp_rank
-                ]
-                if allowed_token_ids_mask is not None:
-                    # Slice to actual batch size for this rank
-                    allowed_token_ids_mask = allowed_token_ids_mask[:sz]
-
+                allowed_token_ids_mask = model_input.allowed_token_ids_mask_list[dp_rank]
                 bad_words_token_ids = model_input.bad_words_token_ids_list[dp_rank]
-
                 logitsprocs = model_input.logitsprocs_list[dp_rank]
-                if logitsprocs is None:
-                    logitsprocs = LogitsProcessors()
 
-                # Create SamplingMetadata for this DP rank
-                sampling_metadata = SamplingMetadata(
-                    temperature=temperature if not all_greedy else None,
-                    all_greedy=all_greedy,
-                    all_random=all_random,
-                    top_p=top_p,
-                    top_k=top_k,
-                    generators=generators,
-                    max_num_logprobs=rank_max_num_logprobs,
-                    no_penalties=no_penalties,
-                    prompt_token_ids=prompt_token_ids,
-                    frequency_penalties=frequency_penalty,
-                    presence_penalties=presence_penalty,
-                    repetition_penalties=repetition_penalty,
-                    output_token_ids=output_token_ids,
-                    allowed_token_ids_mask=allowed_token_ids_mask,
-                    bad_words_token_ids=bad_words_token_ids,
-                    logitsprocs=logitsprocs,
-                )
+                _fast_tok = None
+                if (
+                    is_decode
+                    and sz == 1
+                    and hasattr(self.model, "try_fast_sample_topk")
+                    and getattr(self.model, "_last_topk_payload", None) is not None
+                ):
+                    _prompt_toks = _take(model_input.prompt_tokens) if (not no_penalties and model_input.prompt_tokens is not None) else None
+                    _output_toks = _take(model_input.output_tokens) if (not no_penalties and model_input.output_tokens is not None) else None
+                    _fast_tok = self.model.try_fast_sample_topk(
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        no_penalties=no_penalties,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
+                        repetition_penalty=repetition_penalty,
+                        prompt_tokens=_prompt_toks,
+                        output_tokens=_output_toks,
+                        grammar_bitmask=grammar_bitmask,
+                        max_num_logprobs=rank_max_num_logprobs,
+                        allowed_token_ids_mask=allowed_token_ids_mask,
+                        bad_words_token_ids=bad_words_token_ids,
+                        logitsprocs=logitsprocs,
+                        generators=generators,
+                    )
+                    if _fast_tok is None:
+                        logits = self.model.materialize_last_full_logits()
 
-                sampler_output = self.host_sampler(
-                    logits=logits,
-                    sampling_metadata=sampling_metadata,
-                )
-                next_token_ids = sampler_output.sampled_token_ids
-                # Capture logprobs for this DP rank
-                logprobs_per_dp.append(sampler_output.logprobs_tensors)
+                if _fast_tok is not None:
+                    next_token_ids = _fast_tok
+                    logprobs_per_dp.append(None)
+                else:
+                    if grammar_bitmask is not None:
+                        # match shape of logits, which are now unpadded on batch dim
+                        grammar_bitmask = grammar_bitmask[:sz, :]
+                        self.apply_grammar_bitmask(logits, grammar_bitmask)
+
+                    # Output history as list[list[int]] (filter TT -1 padding).
+                    output_token_ids: list[list[int]] = []
+                    if model_input.output_tokens is not None:
+                        output_tokens = _take(model_input.output_tokens)
+                        for i in range(sz):
+                            output_tokens_i = output_tokens[i].tolist()
+                            output_token_ids.append(
+                                [tok for tok in output_tokens_i if tok != -1]
+                            )
+                    else:
+                        output_token_ids = [[] for _ in range(sz)]
+
+                    # Prompt tokens for penalties: must be int64 and padded with a
+                    # valid index (vocab_size), not TT's -1 sentinel.
+                    prompt_token_ids: torch.Tensor | None = None
+                    if not no_penalties:
+                        if model_input.prompt_tokens is not None:
+                            prompt_token_ids = _take(model_input.prompt_tokens).to(
+                                torch.int64
+                            )
+                            prompt_token_ids = prompt_token_ids.masked_fill(
+                                prompt_token_ids == -1, self.vocab_size
+                            )
+                        elif not is_decode:
+                            prompt_token_ids = model_input.input_tokens[
+                                start : start + sz
+                            ].to(torch.int64)
+                            assert model_input.prompt_lens is not None
+                            prompt_lens_t = torch.as_tensor(
+                                model_input.prompt_lens[start : start + sz],
+                                dtype=torch.int64,
+                            )
+                            positions = torch.arange(
+                                prompt_token_ids.shape[1],
+                            ).unsqueeze(0)
+                            pad_mask = positions >= prompt_lens_t.unsqueeze(1)
+                            prompt_token_ids = prompt_token_ids.masked_fill(
+                                pad_mask, self.vocab_size
+                            )
+
+                    # Get host-only sampling params from model_input
+                    # (per-rank lists).
+                    # These are populated for both DP and non-DP cases.
+                    rank_max_num_logprobs = model_input.max_num_logprobs[dp_rank]
+                    allowed_token_ids_mask = model_input.allowed_token_ids_mask_list[  # noqa: E501
+                        dp_rank
+                    ]
+                    if allowed_token_ids_mask is not None:
+                        # Slice to actual batch size for this rank
+                        allowed_token_ids_mask = allowed_token_ids_mask[:sz]
+
+                    bad_words_token_ids = model_input.bad_words_token_ids_list[dp_rank]
+
+                    logitsprocs = model_input.logitsprocs_list[dp_rank]
+                    if logitsprocs is None:
+                        logitsprocs = LogitsProcessors()
+
+                    # Create SamplingMetadata for this DP rank
+                    sampling_metadata = SamplingMetadata(
+                        temperature=temperature if not all_greedy else None,
+                        all_greedy=all_greedy,
+                        all_random=all_random,
+                        top_p=top_p,
+                        top_k=top_k,
+                        generators=generators,
+                        max_num_logprobs=rank_max_num_logprobs,
+                        no_penalties=no_penalties,
+                        prompt_token_ids=prompt_token_ids,
+                        frequency_penalties=frequency_penalty,
+                        presence_penalties=presence_penalty,
+                        repetition_penalties=repetition_penalty,
+                        output_token_ids=output_token_ids,
+                        allowed_token_ids_mask=allowed_token_ids_mask,
+                        bad_words_token_ids=bad_words_token_ids,
+                        logitsprocs=logitsprocs,
+                    )
+
+                    sampler_output = self.host_sampler(
+                        logits=logits,
+                        sampling_metadata=sampling_metadata,
+                    )
+                    next_token_ids = sampler_output.sampled_token_ids
+                    # Capture logprobs for this DP rank
+                    logprobs_per_dp.append(sampler_output.logprobs_tensors)
             else:  # sample on device
                 # Normalize TT sampled tokens to 1D [sz]. Prefill can return [sz]
                 # while decode may return [sz, 1]; downstream logprobs packing

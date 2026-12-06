@@ -451,6 +451,18 @@ def register_tt_models(register_test_models=False) -> None:
         "TTQwen3_5MoeForConditionalGeneration",
         "models.demos.blackhole.qwen36.tt.qwen36_vllm:Qwen36ForCausalLM",
     )
+    # Qwen4 - MoE (register both HF and TT-prefixed arch names)
+    for _q4_arch in (
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+        "TTQwen4MoeForConditionalGeneration",
+        "TTQwen4MoeForCausalLM",
+    ):
+        _register_model_if_missing(
+            ModelRegistry,
+            _q4_arch,
+            "models.demos.blackhole.qwen4.qwen4_vllm:Qwen4ForCausalLM",
+        )
 
     # Qwen2.5 - Vision
     _register_model_if_missing(
@@ -654,6 +666,42 @@ class TTPlatform(Platform):
         vllm_config.scheduler_config.disable_chunked_mm_input = True
 
         speculative_config = vllm_config.speculative_config
+        if speculative_config is None:
+            hf_auto = vllm_config.model_config.hf_config
+            text_auto = getattr(hf_auto, "text_config", hf_auto)
+            geom_auto = (
+                getattr(text_auto, "hidden_size", None),
+                getattr(text_auto, "linear_num_key_heads", None),
+                getattr(text_auto, "linear_num_value_heads", None),
+                getattr(text_auto, "linear_key_head_dim", None),
+                getattr(text_auto, "linear_value_head_dim", None),
+                getattr(text_auto, "linear_conv_kernel_dim", None),
+                getattr(text_auto, "num_attention_heads", None),
+                getattr(text_auto, "num_key_value_heads", None),
+                getattr(text_auto, "head_dim", None),
+            )
+            if (
+                os.environ.get("QWEN4_MTP", "0") == "1"
+                and os.environ.get("QWEN36_MTP", "0") == "1"
+                and os.environ.get("QWEN36_GENERIC_BASELINE", "0") != "1"
+                and getattr(hf_auto, "model_type", None) == "qwen4_moe"
+                and geom_auto == (2048, 16, 32, 128, 128, 4, 16, 2, 256)
+                and vllm_config.scheduler_config.max_num_seqs == 1
+                and vllm_config.parallel_config.data_parallel_size == 1
+            ):
+                from vllm.config import SpeculativeConfig
+
+                speculative_config = SpeculativeConfig(
+                    method="mtp",
+                    model=vllm_config.model_config.model,
+                    num_speculative_tokens=1,
+                    target_model_config=vllm_config.model_config,
+                    target_parallel_config=vllm_config.parallel_config,
+                )
+                vllm_config.speculative_config = speculative_config
+                logger.info(
+                    "[VERIFY_OP] Auto-enabled default MTP-1 speculative_config for Qwen4-35B-A3B (QWEN4_MTP=1, max_num_seqs=1)"
+                )
         if speculative_config is None:
             os.environ["QWEN36_DFLASH"] = "0"
         if speculative_config is not None:
