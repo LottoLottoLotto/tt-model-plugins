@@ -693,7 +693,7 @@ class TTPlatform(Platform):
 
                 speculative_config = SpeculativeConfig(
                     method="mtp",
-                    model=vllm_config.model_config.model,
+                    model=vllm_config.model_config.hf_config_path or vllm_config.model_config.model,
                     num_speculative_tokens=1,
                     target_model_config=vllm_config.model_config,
                     target_parallel_config=vllm_config.parallel_config,

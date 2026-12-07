@@ -1500,7 +1500,11 @@ class TTModelRunner:
     def _speculation_request(self, has_structured_outputs: bool):
         """(speculate, sampling request): greedy unpenalized requests keep the greedy device cycle (request None);
         eligible random/penalized single requests run the sampled cycle."""
-        if self.input_batch.all_greedy and self._device_sampling_request_supported(has_structured_outputs):
+        if (
+            self.input_batch.all_greedy
+            and self.input_batch.no_penalties
+            and self._device_sampling_request_supported(has_structured_outputs)
+        ):
             return True, None
         if not self.supports_sampled_speculation or self.dflash_enabled or has_structured_outputs:
             return False, None
