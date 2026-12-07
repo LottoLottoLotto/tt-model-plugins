@@ -340,6 +340,72 @@ def wrap_tokenizer(tokenizer, mode=None):
     return wrapped
 
 
+def _materialize_symlinked_tokenizer_dir(path_or_repo_id):
+    """Work around transformers.dynamic_module_utils resolving symlinks into HF blobs/
+    and failing to find sibling relative-import .py files (e.g. from .encoding_qwen4)."""
+    if not isinstance(path_or_repo_id, (str, os.PathLike)):
+        return path_or_repo_id
+    p = str(path_or_repo_id)
+    if not os.path.isdir(p):
+        return path_or_repo_id
+    try:
+        entries = os.listdir(p)
+    except OSError:
+        return path_or_repo_id
+    if not any(name.endswith(".py") and os.path.islink(os.path.join(p, name)) for name in entries):
+        return path_or_repo_id
+    import hashlib
+    import shutil
+    import tempfile
+
+    key = hashlib.sha256(os.path.abspath(p).encode("utf-8")).hexdigest()[:16]
+    dest = os.path.join(tempfile.gettempdir(), f"vllm_tt_tok_{key}")
+    marker = os.path.join(dest, ".ready")
+    if os.path.isfile(marker):
+        return dest
+    tmp_dest = f"{dest}.{os.getpid()}.tmp"
+    shutil.rmtree(tmp_dest, ignore_errors=True)
+    os.makedirs(tmp_dest, exist_ok=True)
+    for name in entries:
+        src = os.path.join(p, name)
+        if not os.path.isfile(src):
+            continue
+        if name.endswith((".safetensors", ".bin", ".pt", ".gguf")):
+            continue
+        try:
+            if os.path.getsize(src) > 64 * 1024 * 1024:
+                continue
+            shutil.copyfile(src, os.path.join(tmp_dest, name))
+        except OSError:
+            continue
+    with open(os.path.join(tmp_dest, ".ready"), "w") as f:
+        f.write("ok\n")
+    try:
+        os.replace(tmp_dest, dest)
+    except OSError:
+        shutil.rmtree(tmp_dest, ignore_errors=True)
+    return dest if os.path.isfile(marker) else path_or_repo_id
+
+
+def _install_symlink_tokenizer_fix() -> None:
+    from transformers import AutoTokenizer
+    from vllm.tokenizers.hf import CachedHfTokenizer
+
+    for tok_cls in (CachedHfTokenizer, AutoTokenizer):
+        if getattr(tok_cls, "_tt_symlink_fix_installed", False):
+            continue
+        orig_fn = tok_cls.from_pretrained.__func__
+
+        def _make_patched(orig):
+            def _patched_from_pretrained(cls, path_or_repo_id, *args, **kwargs):
+                real_path = _materialize_symlinked_tokenizer_dir(path_or_repo_id)
+                return orig(cls, real_path, *args, **kwargs)
+            return classmethod(_patched_from_pretrained)
+
+        tok_cls.from_pretrained = _make_patched(orig_fn)
+        tok_cls._tt_symlink_fix_installed = True
+
+
 def install() -> None:
     """Serve the prompt encoding of every tokenizer vLLM loads through ``CachedHfTokenizer`` with toks, in the
     processes that tokenize prompts (the API server / frontend). The engine core process (``EngineCore_DP<n>``) only
@@ -348,6 +414,8 @@ def install() -> None:
     import multiprocessing
 
     import vllm.envs as envs
+
+    _install_symlink_tokenizer_fix()
 
     mode = toks_mode()
     # Known to vLLM's environment validation (no "Unknown vLLM environment variable" warning / hard failure).
