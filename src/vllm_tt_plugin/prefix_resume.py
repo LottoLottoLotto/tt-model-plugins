@@ -284,13 +284,11 @@ class PrefixResume:
                 fork = shared // self.align * self.align
                 if fork > length:
                     self.want(request.all_token_ids, fork)
-            # Third element: vLLM's shared-prefix boundary for sparse-retention KV
-            # groups. TT models own their recurrent/window state, so none applies.
             if not length:
-                return kv_cache_manager.empty_kv_cache_blocks, 0, 0
+                return kv_cache_manager.empty_kv_cache_blocks, 0
             logger.info("Prefix resume: request %s resumes at %d of %d tokens", request.request_id, length,
                         request.num_tokens)
-            return kv_cache_manager.create_kv_cache_blocks(([pool.blocks[b] for b in block_ids],)), length, 0
+            return kv_cache_manager.create_kv_cache_blocks(([pool.blocks[b] for b in block_ids],)), length
 
         kv_cache_manager.get_computed_blocks = get_computed_blocks
         self.enabled = True
