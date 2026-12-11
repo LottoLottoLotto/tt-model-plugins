@@ -686,7 +686,7 @@ class TTPlatform(Platform):
                 and os.environ.get("QWEN36_GENERIC_BASELINE", "0") != "1"
                 and getattr(hf_auto, "model_type", None) == "qwen4_moe"
                 and geom_auto == (2048, 16, 32, 128, 128, 4, 16, 2, 256)
-                and vllm_config.scheduler_config.max_num_seqs == 1
+                and 1 <= vllm_config.scheduler_config.max_num_seqs <= 4
                 and vllm_config.parallel_config.data_parallel_size == 1
             ):
                 from vllm.config import SpeculativeConfig
@@ -764,7 +764,12 @@ class TTPlatform(Platform):
                 raise ValueError("TT speculation requires native BF16 row-major L1 GDN state")
             if geometry[0] == 5120 and os.environ.get("QWEN36_OPTIMIZED_27B") != "1":
                 raise ValueError("27B speculation requires QWEN36_OPTIMIZED_27B=1")
-            if vllm_config.scheduler_config.max_num_seqs != 1:
+            is_qwen4_batched_mtp = (
+                not is_dflash
+                and getattr(hf, "model_type", None) == "qwen4_moe"
+                and 1 <= vllm_config.scheduler_config.max_num_seqs <= 4
+            )
+            if vllm_config.scheduler_config.max_num_seqs != 1 and not is_qwen4_batched_mtp:
                 raise ValueError("TT speculation owns one recurrent-state stream; max_num_seqs must be 1")
         assert (
             vllm_config.parallel_config.tensor_parallel_size == 1

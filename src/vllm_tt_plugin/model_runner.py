@@ -663,11 +663,25 @@ class TTModelRunner:
         dead = set(scheduler_output.finished_req_ids) | set(scheduler_output.preempted_req_ids or ())
         for req_id in scheduler_output.finished_req_ids:
             self._exact_owners.pop(req_id, None)
+        if dead and hasattr(self.model, "clear_req_draft_state"):
+            self.model.clear_req_draft_state(dead)
         if self._speculative_owner in dead:
             self._reset_speculation()
         elif (self._pending_draft_token_ids is not None
                 and dead.intersection(self._pending_draft_token_ids.req_ids)):
-            self._pending_draft_token_ids = None
+            kept = [
+                (r, d)
+                for r, d in zip(
+                    self._pending_draft_token_ids.req_ids,
+                    self._pending_draft_token_ids.draft_token_ids,
+                )
+                if r not in dead
+            ]
+            self._pending_draft_token_ids = (
+                DraftTokenIds([r for r, _ in kept], [d for _, d in kept])
+                if kept
+                else None
+            )
         self._release_dead_state_slots(scheduler_output)
 
         # Remove the finished requests from the persistent batch.
@@ -1218,6 +1232,38 @@ class TTModelRunner:
                             self._speculative_owner == req_id and self._dflash_context_valid
                         ))):
                     speculative_drafts = drafts
+            elif (
+                self.speculation_enabled
+                and not self.dflash_enabled
+                and len(req_indices) == 2
+                and self.speculative_depth == 1
+                and hasattr(self.model, "mtp_step_b2")
+            ):
+                b2_drafts: list[list[int]] = []
+                all_ok = True
+                for row in range(2):
+                    req_index = req_indices[row]
+                    req_id = input_batch.req_ids[req_index]
+                    drafts = [int(t) for t in scheduled_drafts.get(req_id, ())]
+                    position = int(input_positions[row])
+                    req_state = self.requests[req_id]
+                    owned_pages = req_state.block_ids[0]
+                    needed_pages = (position + self.speculative_depth) // self.cache_config.block_size + 1
+                    if (
+                        len(drafts) == self.speculative_depth
+                        and all(0 <= t < self.vocab_size for t in drafts)
+                        and len(owned_pages) >= needed_pages
+                        and num_sched[req_id] >= self.speculative_depth + 1
+                        and int(input_batch.num_computed_tokens_cpu[req_index]) == position
+                        and self._speculation_remaining(req_id) >= self.speculative_depth + 1
+                        and self._speculation_context_fits(position)
+                    ):
+                        b2_drafts.append(drafts)
+                    else:
+                        all_ok = False
+                        break
+                if all_ok and len(b2_drafts) == 2:
+                    speculative_drafts = b2_drafts
             # For on-device decode sampling, tell the backend if the padded
             # decode batch layout changed since the previous step.
             reset_batch = self._decode_layout_changed_since_last_decode
@@ -1496,6 +1542,39 @@ class TTModelRunner:
                 return None
             rows.append(request)
         return rows
+
+    def _speculation_request_for(self, req_id: str, has_structured_outputs: bool):
+        """Per-request speculation eligibility for multi-request MTP-1."""
+        if has_structured_outputs or self.model_config.logits_processors or self.dflash_enabled:
+            return False, None
+        state = self.requests.get(req_id)
+        if state is None:
+            return False, None
+        params = state.sampling_params
+        if (
+            params.logprobs is not None
+            or params.prompt_logprobs is not None
+            or params.allowed_token_ids
+            or params.bad_words_token_ids
+            or params.logit_bias
+            or (params.min_tokens and len(state.output_token_ids) < params.min_tokens)
+            or getattr(params, "structured_outputs", None) is not None
+            or getattr(params, "guided_decoding", None) is not None
+            or getattr(params, "logits_processors", None)
+        ):
+            return False, None
+        is_greedy = (params.temperature == 0.0) or (getattr(params.sampling_type, "name", "") == "GREEDY")
+        no_pen = (
+            params.presence_penalty == 0.0
+            and params.frequency_penalty == 0.0
+            and params.repetition_penalty == 1.0
+        )
+        if is_greedy and no_pen:
+            return True, None
+        if not self.supports_sampled_speculation:
+            return False, None
+        req = self._exact_sampling_request(req_id)
+        return req is not None, req
 
     def _speculation_request(self, has_structured_outputs: bool):
         """(speculate, sampling request): greedy unpenalized requests keep the greedy device cycle (request None);
@@ -2524,11 +2603,15 @@ class TTModelRunner:
         if self.async_decode.must_drain_pending_async_steps(steady_decode_candidate):
             self.async_decode.wait_for_all_pending_async_steps()
 
+        _prof = os.environ.get("QWEN4_PROFILE_STEP", "0") == "1"
+        _t_em0 = time.perf_counter() if _prof else 0.0
+
         # Grammar is applied at sample time, so the forward builds without it.
         model_input = self.build_model_input(scheduler_output, None)
         if model_input is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
 
+        _t_em1 = time.perf_counter() if _prof else 0.0
         is_decode = model_input.prompt_lens is None
         if self.non_dp_async_scheduling and is_decode:
             steady_decode_fast_path = self.async_decode.can_use_steady_decode_fast_path(
@@ -2551,6 +2634,9 @@ class TTModelRunner:
         # Synchronous path (prefill, or decode without async scheduling): run
         # the forward now and defer sampling to ``sample_tokens``.
         fwd = self._forward_with_model_input(model_input)
+        if _prof and is_decode:
+            _t_em2 = time.perf_counter()
+            self._prof_last_em = (_t_em0, _t_em1, _t_em2, int(model_input.unpadded_batch_size[0] if isinstance(model_input.unpadded_batch_size, list) else model_input.unpadded_batch_size))
         self._pending_samples.append(partial(self._finish_nondp_sync, fwd=fwd))
         return None
 
@@ -2626,6 +2712,8 @@ class TTModelRunner:
             )
         if isinstance(fwd.tt_out, tuple) and fwd.tt_out and fwd.tt_out[0] == "tt_speculative":
             return self._finish_speculative(fwd)
+        if isinstance(fwd.tt_out, tuple) and fwd.tt_out and fwd.tt_out[0] == "tt_speculative_b2":
+            return self._finish_speculative_b2(fwd)
         fwd = replace(
             fwd,
             model_input=self._apply_grammar_to_input(
@@ -2654,6 +2742,48 @@ class TTModelRunner:
 
         out = self.apply_and_build_runner_output(sampled_token_ids, logprobs)
         self._pending_draft_token_ids = None
+        has_structured = any(mask is not None for mask in fwd.model_input.grammar_bitmask)
+        if (
+            self.speculation_enabled
+            and not self.dflash_enabled
+            and self.tt_max_batch_size > 1
+            and hasattr(self.model, "mtp_step_b2")
+        ):
+            num_reqs = self.input_batch.num_reqs
+            if (not fwd.is_decode) or num_reqs in (1, 2):
+                slots = (
+                    list(fwd.model_input.prefill_empty_slots)
+                    if (not fwd.is_decode and fwd.model_input.prefill_empty_slots is not None)
+                    else list(range(num_reqs))
+                )
+                draft_req_ids: list[str] = []
+                draft_lists: list[list[int]] = []
+                for row in range(num_reqs):
+                    req_id = self.input_batch.req_ids[row]
+                    pos = int(self.input_batch.num_tokens[row]) - 1
+                    if (
+                        self._speculation_context_fits(pos)
+                        and self._speculation_remaining(req_id) >= self.speculative_depth + 1
+                        and not self._speculation_stopped(req_id)
+                    ):
+                        ok, spec_req = self._speculation_request_for(req_id, has_structured)
+                        if ok:
+                            first_token = int(sampled_token_ids.reshape(-1)[row])
+                            drafts = self.model.mtp_first_drafts(
+                                first_token,
+                                pos,
+                                request=spec_req,
+                                req_id=req_id,
+                                slot=int(slots[row]),
+                                from_prefill=(not fwd.is_decode),
+                            )
+                            if len(drafts) == self.speculative_depth:
+                                draft_req_ids.append(req_id)
+                                draft_lists.append(drafts)
+                if draft_req_ids:
+                    self._pending_draft_token_ids = DraftTokenIds(draft_req_ids, draft_lists)
+            return out
+
         speculate, spec_request = False, None
         if (
             self.speculation_enabled
@@ -2667,9 +2797,7 @@ class TTModelRunner:
                 and self.model.dflash_available()
             ))
         ):
-            speculate, spec_request = self._speculation_request(
-                any(mask is not None for mask in fwd.model_input.grammar_bitmask)
-            )
+            speculate, spec_request = self._speculation_request(has_structured)
         if speculate:
             first_token = int(sampled_token_ids.reshape(-1)[0])
             position = int(self.input_batch.num_tokens[0]) - 1
@@ -2687,6 +2815,51 @@ class TTModelRunner:
                 and self._speculation_stopped(self.input_batch.req_ids[0])):
             self._reset_speculation()
         return out
+
+    def _finish_speculative_b2(self, fwd: _SyncForward) -> ModelRunnerOutput:
+        _, emitted_list, next_drafts_list = fwd.tt_out
+        num_reqs = self.input_batch.num_reqs
+        output_req_ids = list(self.input_batch.req_ids[:num_reqs])
+        committed_all: list[list[int]] = []
+        next_req_ids: list[str] = []
+        next_drafts: list[list[int]] = []
+        for row in range(num_reqs):
+            req_id = output_req_ids[row]
+            committed_row: list[int] = []
+            for tok in emitted_list[row]:
+                start_idx = int(self.input_batch.num_tokens[row])
+                end_idx = start_idx + 1
+                assert end_idx <= self.model_config.max_model_len, (
+                    f"Sampled token IDs exceed max_model_len: {end_idx} > {self.model_config.max_model_len}"
+                )
+                self.input_batch.token_ids_cpu[row, start_idx] = int(tok)
+                self.input_batch.num_tokens[row] = end_idx
+                output_token_ids = self.input_batch.req_output_token_ids[row]
+                assert output_token_ids is not None
+                output_token_ids.append(int(tok))
+                committed_row.append(int(tok))
+                if self._speculation_stopped(req_id):
+                    break
+            committed_all.append(committed_row)
+            if (
+                not self._speculation_stopped(req_id)
+                and self._speculation_context_fits(int(self.input_batch.num_tokens[row]) - 1)
+                and self._speculation_remaining(req_id) >= self.speculative_depth + 1
+                and len(next_drafts_list[row]) == self.speculative_depth
+            ):
+                next_req_ids.append(req_id)
+                next_drafts.append(next_drafts_list[row])
+        self._pending_draft_token_ids = (
+            DraftTokenIds(next_req_ids, next_drafts) if next_req_ids else None
+        )
+        return ModelRunnerOutput(
+            req_ids=output_req_ids,
+            req_id_to_index={r: i for i, r in enumerate(output_req_ids)},
+            sampled_token_ids=committed_all,
+            logprobs=None,
+            prompt_logprobs_dict=dict.fromkeys(output_req_ids, None),
+            pooler_output=[],
+        )
 
     def _finish_speculative(self, fwd: _SyncForward) -> ModelRunnerOutput:
         _, emitted, next_drafts = fwd.tt_out
@@ -3037,7 +3210,62 @@ class TTModelRunner:
                 tt_out, _ = tt_out
         elif (
             self.speculation_enabled
+            and not self.dflash_enabled
             and model_input.speculative_drafts is not None
+            and len(model_input.speculative_drafts) == 2
+            and isinstance(model_input.speculative_drafts[0], list)
+            and self.input_batch.num_reqs == 2
+            and hasattr(self.model, "mtp_step_b2")
+            and (
+                lambda has_s: (
+                    (s0 := self._speculation_request_for(self.input_batch.req_ids[0], has_s))[0]
+                    and (s1 := self._speculation_request_for(self.input_batch.req_ids[1], has_s))[0]
+                )
+            )(any(mask is not None for mask in model_input.grammar_bitmask))
+        ):
+            self._decode_layout_changed_since_last_decode = True
+            _t0 = time.perf_counter()
+            has_s = any(mask is not None for mask in model_input.grammar_bitmask)
+            req_id_0 = self.input_batch.req_ids[0]
+            req_id_1 = self.input_batch.req_ids[1]
+            _, spec_req_0 = self._speculation_request_for(req_id_0, has_s)
+            _, spec_req_1 = self._speculation_request_for(req_id_1, has_s)
+            emitted_list, next_drafts_list = self.model.mtp_step_b2(
+                [int(model_input.input_tokens[0, 0]), int(model_input.input_tokens[1, 0])],
+                model_input.speculative_drafts,
+                [int(model_input.input_positions[0]), int(model_input.input_positions[1])],
+                [self.requests[req_id_0].block_ids[0], self.requests[req_id_1].block_ids[0]],
+                [req_id_0, req_id_1],
+                requests=[spec_req_0, spec_req_1],
+                slot_remap=model_input.slot_remap,
+            )
+            self._speculative_b2_stats = getattr(
+                self, "_speculative_b2_stats", {"cycles": 0, "accepted": 0, "ms": 0.0}
+            )
+            self._speculative_b2_stats["cycles"] += 1
+            self._speculative_b2_stats["accepted"] += (len(emitted_list[0]) - 1) + (len(emitted_list[1]) - 1)
+            self._speculative_b2_stats["ms"] += (time.perf_counter() - _t0) * 1000
+            if self._speculative_b2_stats["cycles"] % 32 == 0:
+                logger.info(
+                    "TT mtp b2 stats cycles=%d accepted=%d/%d mean_cycle_ms=%.3f",
+                    self._speculative_b2_stats["cycles"],
+                    self._speculative_b2_stats["accepted"],
+                    2 * self._speculative_b2_stats["cycles"],
+                    self._speculative_b2_stats["ms"] / self._speculative_b2_stats["cycles"],
+                )
+            return _SyncForward(
+                tt_out=("tt_speculative_b2", emitted_list, next_drafts_list),
+                tt_log_probs=None,
+                sampling_params=sampling_params,
+                model_input=model_input,
+                batch_size_per_dp=batch_size_per_dp,
+                perform_device_sampling=False,
+                is_decode=True,
+            )
+        elif (
+            self.speculation_enabled
+            and model_input.speculative_drafts is not None
+            and (not isinstance(model_input.speculative_drafts[0], list))
             and (not self.dflash_enabled or (
                 self._dflash_context_valid and self.model.dflash_available()
             ))
@@ -3052,6 +3280,10 @@ class TTModelRunner:
             _t0 = time.perf_counter()
             step = self.model.dflash_step if self.dflash_enabled else self.model.mtp_step
             step_kwargs = {"request": spec[1]} if spec[1] is not None else {}
+            if not self.dflash_enabled:
+                step_kwargs["req_id"] = self.input_batch.req_ids[0]
+                if model_input.slot_remap is not None:
+                    step_kwargs["slot_remap"] = model_input.slot_remap
             emitted, next_drafts = step(
                 int(model_input.input_tokens[0, 0]),
                 model_input.speculative_drafts,
@@ -3370,10 +3602,11 @@ class TTModelRunner:
                 bad_words_token_ids = model_input.bad_words_token_ids_list[dp_rank]
                 logitsprocs = model_input.logitsprocs_list[dp_rank]
 
+                _t_samp0 = time.perf_counter()
                 _fast_tok = None
                 if (
                     is_decode
-                    and sz == 1
+                    and sz >= 1
                     and hasattr(self.model, "try_fast_sample_topk")
                     and getattr(self.model, "_last_topk_payload", None) is not None
                 ):
@@ -3398,6 +3631,30 @@ class TTModelRunner:
                     )
                     if _fast_tok is None:
                         logits = self.model.materialize_last_full_logits()
+
+                if os.environ.get("QWEN4_PROFILE_STEP", "0") == "1" and is_decode and sz >= 2:
+                    _t_samp1 = time.perf_counter()
+                    _em = getattr(self, "_prof_last_em", None)
+                    _prev_end = getattr(self, "_prof_prev_end", None)
+                    self._prof_prev_end = _t_samp1
+                    if _em is not None:
+                        _t_em0, _t_em1, _t_em2, _bsz = _em
+                        _gap = (_t_em0 - _prev_end) * 1000 if _prev_end is not None else 0.0
+                        _rec = getattr(self, "_prof_mr", None)
+                        if _rec is None:
+                            _rec = self._prof_mr = {}
+                        _rec.setdefault(sz, []).append((
+                            _gap, (_t_em1 - _t_em0) * 1000, (_t_em2 - _t_em1) * 1000,
+                            (_t_samp0 - _t_em2) * 1000, (_t_samp1 - _t_samp0) * 1000,
+                            1 if _fast_tok is not None else 0,
+                            (_t_samp1 - _prev_end) * 1000 if _prev_end is not None else 0.0,
+                        ))
+                        if len(_rec[sz]) % 64 == 0:
+                            import statistics
+                            rows = _rec[sz][-64:]
+                            meds = [round(statistics.median(r[i] for r in rows), 3) for i in (0, 1, 2, 3, 4, 6)]
+                            hits = sum(r[5] for r in rows)
+                            print(f"[PROF_MR B={sz} n={len(_rec[sz])}] vllm_gap={meds[0]}ms build_in={meds[1]}ms fwd={meds[2]}ms pre_samp={meds[3]}ms samp={meds[4]}ms full_step={meds[5]}ms fast_hits={hits}/64", flush=True)
 
                 if _fast_tok is not None:
                     next_token_ids = _fast_tok

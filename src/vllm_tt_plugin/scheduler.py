@@ -127,6 +127,11 @@ class TTScheduler(AsyncScheduler):
             (self.vllm_config.additional_config or {}).get("_tt_qwen_batched_prefill", False)
         )
         self._prefill_turn_due = False
+        import os
+        self._decode_steps_per_prefill_chunk = max(
+            1, int(os.environ.get("QWEN4_DECODE_STEPS_PER_PREFILL_CHUNK", "128"))
+        )
+        self._decode_turns_since_prefill = 0
         if self._qwen_batched_prefill:
             # Reuse the upstream pre-allocation alignment hook. Qwen's state
             # is model-owned, not a Mamba cache group, so its split rule below
@@ -151,10 +156,10 @@ class TTScheduler(AsyncScheduler):
             + num_external_computed_tokens
         )
         if start + num_new_tokens < request.num_tokens:
-            # Every non-final chunk ends on a GDN scan boundary (128) and
-            # therefore also a paged-KV boundary (64). A short remaining turn
-            # budget simply leaves this request for the next prefill turn.
-            return max(0, (start + num_new_tokens) // 128 * 128 - start)
+            # Every non-final chunk ends on an absolute 2,048-token boundary so interleaved
+            # prefill executes the exact same chunk schedule and pad bucket as solo prefill,
+            # guaranteeing bit-identical logits/state and exact 2,048-aligned prefix snapshots.
+            return max(0, (start + num_new_tokens) // 2048 * 2048 - start)
         return num_new_tokens
 
     def set_forced_mode(self, mode: TTSchedulingMode) -> None:
@@ -189,13 +194,28 @@ class TTScheduler(AsyncScheduler):
         if self._qwen_batched_prefill:
             if not has_pending_prefill:
                 self._prefill_turn_due = False
-            elif has_running and not self._prefill_turn_due:
-                result = self._schedule_decode_only()
-                if result.total_num_scheduled_tokens:
+                self._decode_turns_since_prefill = 0
+            else:
+                # Immediately admit waiting short prompts (<= 2,048 tok) into free slots so they
+                # never wait behind a K-step decode burst for their first token.
+                if (
+                    bool(self.waiting)
+                    and len(self.running) < self.max_num_running_reqs
+                    and (first_w := self.waiting.peek_request()) is not None
+                    and (first_w.num_tokens - first_w.num_computed_tokens) <= 2048
+                ):
                     self._prefill_turn_due = True
-                    return self._finalize_scheduler_output(result)
+                if has_running and not self._prefill_turn_due:
+                    result = self._schedule_decode_only()
+                    if result.total_num_scheduled_tokens:
+                        self._decode_turns_since_prefill += 1
+                        if self._decode_turns_since_prefill >= self._decode_steps_per_prefill_chunk:
+                            self._prefill_turn_due = True
+                            self._decode_turns_since_prefill = 0
+                        return self._finalize_scheduler_output(result)
             # At most one prefill turn may intervene between decode turns.
             self._prefill_turn_due = False
+            self._decode_turns_since_prefill = 0
 
         # Default mode:
         # Prefer prefill whenever there is pending prefill work - either new
@@ -235,11 +255,25 @@ class TTScheduler(AsyncScheduler):
         saved_budget = self.max_num_scheduled_tokens
         if self._qwen_batched_prefill:
             self.max_num_scheduled_tokens = min(saved_budget, 2048)
+        # Anti-starvation: when a long prompt is chunk-prefilling and a short waiting prompt
+        # (<= 2,048 remaining tokens) can fit in a free slot, admit waiting first on this turn.
+        defer_partials = []
+        if (
+            self._qwen_batched_prefill
+            and partial_prefills
+            and self.waiting
+            and (len(pure_decodes) + len(partial_prefills)) < saved_max
+        ):
+            first_w = self.waiting.peek_request()
+            if first_w is not None and (first_w.num_tokens - first_w.num_computed_tokens) <= 2048:
+                defer_partials = partial_prefills
+                partial_prefills = []
         self.running = partial_prefills
-        self.max_num_running_reqs = max(0, saved_max - len(pure_decodes))
+        self.max_num_running_reqs = max(0, saved_max - len(pure_decodes) - len(defer_partials))
         try:
             result = super().schedule()
         finally:
+            self.running.extend(defer_partials)
             self.running.extend(pure_decodes)
             self.max_num_running_reqs = saved_max
             self.max_num_scheduled_tokens = saved_budget
