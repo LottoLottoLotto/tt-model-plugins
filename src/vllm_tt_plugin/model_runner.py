@@ -1249,20 +1249,32 @@ class TTModelRunner:
                     req_state = self.requests[req_id]
                     owned_pages = req_state.block_ids[0]
                     needed_pages = (position + self.speculative_depth) // self.cache_config.block_size + 1
+                    rem_s = self._speculation_remaining(req_id)
                     if (
                         len(drafts) == self.speculative_depth
                         and all(0 <= t < self.vocab_size for t in drafts)
                         and len(owned_pages) >= needed_pages
                         and num_sched[req_id] >= self.speculative_depth + 1
                         and int(input_batch.num_computed_tokens_cpu[req_index]) == position
-                        and self._speculation_remaining(req_id) >= self.speculative_depth + 1
+                        and rem_s >= self.speculative_depth + 1
                         and self._speculation_context_fits(position)
                     ):
                         b2_drafts.append(drafts)
+                    elif (
+                        rem_s == 1
+                        and len(owned_pages) >= position // self.cache_config.block_size + 1
+                        and int(input_batch.num_computed_tokens_cpu[req_index]) == position
+                        and self._speculation_context_fits(position)
+                    ):
+                        # Finishing slot (remaining == 1): keep the sibling slot on B=2 x MTP-1
+                        b2_drafts.append(drafts if (len(drafts) == self.speculative_depth and all(0 <= t < self.vocab_size for t in drafts)) else [0])
                     else:
                         all_ok = False
                         break
-                if all_ok and len(b2_drafts) == 2:
+                if all_ok and len(b2_drafts) == 2 and any(
+                    self._speculation_remaining(input_batch.req_ids[req_indices[r]]) >= self.speculative_depth + 1
+                    for r in range(2)
+                ):
                     speculative_drafts = b2_drafts
             # For on-device decode sampling, tell the backend if the padded
             # decode batch layout changed since the previous step.
@@ -3230,6 +3242,17 @@ class TTModelRunner:
             req_id_1 = self.input_batch.req_ids[1]
             _, spec_req_0 = self._speculation_request_for(req_id_0, has_s)
             _, spec_req_1 = self._speculation_request_for(req_id_1, has_s)
+            _gens = (
+                model_input.generators_list[0]
+                if getattr(model_input, "generators_list", None)
+                else getattr(getattr(self.input_batch, "sampling", None), "generators", {})
+            ) or {}
+            _final_gens = [
+                (_gens.get(0, True) if self._speculation_remaining(req_id_0) == 1 else None),
+                (_gens.get(1, True) if self._speculation_remaining(req_id_1) == 1 else None),
+            ]
+            if not any(_final_gens):
+                _final_gens = None
             emitted_list, next_drafts_list = self.model.mtp_step_b2(
                 [int(model_input.input_tokens[0, 0]), int(model_input.input_tokens[1, 0])],
                 model_input.speculative_drafts,
@@ -3238,6 +3261,7 @@ class TTModelRunner:
                 [req_id_0, req_id_1],
                 requests=[spec_req_0, spec_req_1],
                 slot_remap=model_input.slot_remap,
+                final_only_gens=_final_gens,
             )
             self._speculative_b2_stats = getattr(
                 self, "_speculative_b2_stats", {"cycles": 0, "accepted": 0, "ms": 0.0}
