@@ -1101,6 +1101,33 @@ class TTModelRunner:
         block_tables_per_group = input_batch.block_tables_for_rows(
             req_indices, target_width
         )
+        # Zero unowned tail columns of each row's block table: vLLM's persistent
+        # BlockTable.add_row only overwrites [:n_owned], leaving stale physical
+        # block IDs from longer previous requests in [n_owned:]. Padded prefill
+        # chunks (pad_T > T) or finishing-sibling verify slots would otherwise
+        # write into those stale blocks, silently corrupting cached snapshots.
+        _assert_own = os.environ.get("QWEN4_ASSERT_BLOCK_OWNERSHIP", "0") == "1"
+        cleaned_bt_groups: list[torch.Tensor] = []
+        for g_idx, bt in enumerate(block_tables_per_group):
+            bt_clean = bt.clone()
+            for local_row, batch_idx in enumerate(req_indices):
+                req_id = input_batch.req_ids[batch_idx]
+                req_state = self.requests.get(req_id)
+                if req_state is not None and g_idx < len(req_state.block_ids):
+                    owned = req_state.block_ids[g_idx]
+                    n_owned = len(owned)
+                    if n_owned < bt_clean.shape[1]:
+                        bt_clean[local_row, n_owned:] = 0
+                    if _assert_own:
+                        owned_set = set(owned)
+                        nz = [int(b) for b in bt_clean[local_row].tolist() if int(b) != 0]
+                        bad = [b for b in nz if b not in owned_set]
+                        assert not bad, (
+                            f"QWEN4_ASSERT_BLOCK_OWNERSHIP failed for req={req_id} g={g_idx}: "
+                            f"unowned block_ids={bad} in block_table"
+                        )
+            cleaned_bt_groups.append(bt_clean)
+        block_tables_per_group = cleaned_bt_groups
 
         # DP optimization: don't send padding blocks if possible to reduce
         # overhead from gathering inputs to rank 0 and rely on DP concat
