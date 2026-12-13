@@ -36,12 +36,40 @@ from vllm_tt_plugin.logger import init_tt_logger
 logger = init_tt_logger(__name__)
 
 
-def token_key(tokens, length: int) -> bytes:
-    """Digest of the first ``length`` token ids (int32, host order)."""
+def mm_items(mm_features, min_pixels: int = 0, max_pixels: int = 0) -> tuple[tuple, ...]:
+    """Extract sorted multimodal item descriptors for prefix-resume keying:
+    ``(offset, length, identifier, min_pixels, max_pixels)``.
+    Uses only fields guaranteed present on both scheduler Request and worker CachedRequestState
+    (``feat.data`` is stripped/None on the scheduler side; ``feat.identifier`` is vLLM's content hash)."""
+    if not mm_features:
+        return ()
+    out = []
+    for feat in mm_features:
+        pos = getattr(feat, "mm_position", None)
+        off = int(getattr(pos, "offset", 0)) if pos is not None else 0
+        length = int(getattr(pos, "length", 0)) if pos is not None else 0
+        ident = str(getattr(feat, "identifier", "") or "")
+        out.append((off, length, ident, int(min_pixels), int(max_pixels)))
+    out.sort()
+    return tuple(out)
+
+
+def token_key(tokens, length: int, mm: tuple = (), tower_mode: str = "") -> bytes:
+    """Digest of the first ``length`` token ids (int32, host order), plus every multimodal item
+    overlapping ``[0, length)`` and ``tower_mode``. Text-only keys (``mm == ()``) are unchanged."""
     array = np.asarray(tokens[:length], dtype=np.int32)
     if array.shape != (length,):
         raise ValueError(f"token prefix has shape {array.shape}, expected ({length},)")
-    return hashlib.sha256(array.tobytes()).digest()
+    digest = hashlib.sha256(array.tobytes())
+    if mm:
+        overlapping = [item for item in mm if item[0] < length]
+        if overlapping:
+            digest.update(b"\x00mm_v1\x00")
+            digest.update(tower_mode.encode("utf-8"))
+            digest.update(b"\x00")
+            for item in overlapping:
+                digest.update((":".join(str(x) for x in item) + "|").encode("utf-8"))
+    return digest.digest()
 
 
 @dataclass
@@ -66,6 +94,9 @@ class PrefixResume:
         self._epoch: dict[int, int] = {}
         self.fork_hints = False  # scheduler asks for snapshots where cached prompts fork
         self.lookahead_tokens = 0  # extra tokens hashed beyond boundary S (0 = default, 1 = MTP-1)
+        self.tower_mode = ""  # vision tower precision/backend mode ("cpu_bf16" / "tt_bfp8")
+        self.mm_min_pixels = 0
+        self.mm_max_pixels = 0
         self._wanted: OrderedDict[bytes, int] = OrderedDict()  # prefix key -> boundary
         self._on_new_blocks_cb = None  # optional callback(list[int]) when KV blocks are allocated/recycled
         self.stats = {"queries": 0, "hits": 0, "hit_tokens": 0, "query_tokens": 0, "puts": 0,
@@ -79,6 +110,9 @@ class PrefixResume:
         max_snapshots: int,
         fork_hints: bool = False,
         lookahead_tokens: int = 0,
+        tower_mode: str = "",
+        mm_min_pixels: int = 0,
+        mm_max_pixels: int = 0,
     ) -> None:
         if align <= 0 or block_size <= 0 or align % block_size:
             raise ValueError("resume alignment must be a positive multiple of the KV block size")
@@ -88,9 +122,12 @@ class PrefixResume:
             self.align, self.block_size, self.max_snapshots = align, block_size, max(0, max_snapshots)
             self.fork_hints = fork_hints
             self.lookahead_tokens = int(lookahead_tokens)
+            self.tower_mode = str(tower_mode or "")
+            self.mm_min_pixels = int(mm_min_pixels)
+            self.mm_max_pixels = int(mm_max_pixels)
         logger.info(
-            "Prefix resume: chunk %d, block %d, max snapshots %d, lookahead %d",
-            align, block_size, max_snapshots, self.lookahead_tokens,
+            "Prefix resume: chunk %d, block %d, max snapshots %d, lookahead %d, tower_mode=%r",
+            align, block_size, max_snapshots, self.lookahead_tokens, self.tower_mode,
         )
 
     def clear(self) -> None:
@@ -105,7 +142,7 @@ class PrefixResume:
     def active(self) -> bool:
         return self.enabled and self.align is not None and self.max_snapshots > 0
 
-    def put(self, tokens, length: int, block_ids, payload: Any, nbytes: int) -> None:
+    def put(self, tokens, length: int, block_ids, payload: Any, nbytes: int, mm: tuple = ()) -> None:
         """Publish the state after a full prefill of ``tokens[:length]`` into ``block_ids``."""
         if not self.active:
             return
@@ -115,7 +152,7 @@ class PrefixResume:
         block_ids = tuple(int(b) for b in block_ids[:nblocks])
         if len(block_ids) != nblocks or any(b <= 0 for b in block_ids):
             raise ValueError("snapshot needs one real (non-null) KV block per prefix block")
-        key = token_key(tokens, length + self.lookahead_tokens)
+        key = token_key(tokens, length + self.lookahead_tokens, mm=mm, tower_mode=self.tower_mode)
         with self._lock:
             old = self._snapshots.pop(key, None)
             if old is not None:
@@ -126,14 +163,14 @@ class PrefixResume:
             self._lengths[length] = self._lengths.get(length, 0) + 1
             self.stats["puts"] += 1
             pinned = set(self._pending.values())
-            for victim in [k for k in self._snapshots if k not in pinned][: max(0, len(self._snapshots) - self.max_snapshots)]:
+            for victim in [k for k in self._snapshots if k != key and k not in pinned][: max(0, len(self._snapshots) - self.max_snapshots)]:
                 self._forget_length(self._snapshots.pop(victim).length)
                 self.stats["evicted"] += 1
 
-    def take(self, tokens, length: int, request_id: str | None = None) -> Any:
+    def take(self, tokens, length: int, request_id: str | None = None, mm: tuple = ()) -> Any:
         """Payload of the snapshot the scheduler resumed this prefill from. With ``request_id``
         only that request is unpinned: concurrent requests may resume from one snapshot."""
-        key = token_key(tokens, length + self.lookahead_tokens)
+        key = token_key(tokens, length + self.lookahead_tokens, mm=mm, tower_mode=self.tower_mode)
         with self._lock:
             snapshot = self._snapshots.get(key)
             if request_id is not None:
@@ -152,28 +189,28 @@ class PrefixResume:
         with self._lock:
             return request_id in self._pending
 
-    def has(self, tokens, length: int) -> bool:
+    def has(self, tokens, length: int, mm: tuple = ()) -> bool:
         if length not in self._lengths or len(tokens) < length + self.lookahead_tokens:
             return False
-        key = token_key(tokens, length + self.lookahead_tokens)
+        key = token_key(tokens, length + self.lookahead_tokens, mm=mm, tower_mode=self.tower_mode)
         with self._lock:
             return key in self._snapshots
 
-    def wanted(self, tokens, length: int) -> bool:
+    def wanted(self, tokens, length: int, mm: tuple = ()) -> bool:
         """Consume a scheduler request to snapshot ``tokens[:length]`` (a fork boundary)."""
         if len(tokens) < length + self.lookahead_tokens:
             return False
         with self._lock:
             if length not in self._wanted.values():
                 return False
-            return self._wanted.pop(token_key(tokens, length + self.lookahead_tokens), None) is not None
+            return self._wanted.pop(token_key(tokens, length + self.lookahead_tokens, mm=mm, tower_mode=self.tower_mode), None) is not None
 
     # ---- scheduler side ---------------------------------------------------------------------
-    def want(self, tokens, length: int) -> None:
+    def want(self, tokens, length: int, mm: tuple = ()) -> None:
         """Ask the model to snapshot ``tokens[:length]`` when a prefill crosses that boundary."""
         if len(tokens) < length + self.lookahead_tokens:
             return
-        key = token_key(tokens, length + self.lookahead_tokens)
+        key = token_key(tokens, length + self.lookahead_tokens, mm=mm, tower_mode=self.tower_mode)
         with self._lock:
             if key in self._snapshots:
                 return
@@ -198,7 +235,7 @@ class PrefixResume:
         if cb is not None and ids:
             cb(ids)
 
-    def find(self, request_id: str, tokens, max_length: int) -> tuple[int, tuple[int, ...]]:
+    def find(self, request_id: str, tokens, max_length: int, mm: tuple = ()) -> tuple[int, tuple[int, ...]]:
         """Longest valid snapshot prefix of ``tokens`` no longer than ``max_length``."""
         with self._lock:
             self.stats["queries"] += 1
@@ -213,7 +250,7 @@ class PrefixResume:
             for length in lengths:
                 if length + la > max_key_len:
                     continue
-                key = hashlib.sha256(array[: length + la].tobytes()).digest()
+                key = token_key(array, length + la, mm=mm, tower_mode=self.tower_mode)
                 snapshot = self._snapshots.get(key)
                 if snapshot is None:
                     continue
@@ -257,21 +294,21 @@ class PrefixResume:
             if self.align is None:
                 # The model never configured resume: plain vLLM prefix caching semantics.
                 return vllm_get_computed_blocks(request)
+            mm = mm_items(request.mm_features, self.mm_min_pixels, self.mm_max_pixels) if request.mm_features else ()
             if (
                 request.skip_reading_prefix_cache
-                or request.mm_features
                 or request.lora_request is not None
                 or getattr(request, "cache_salt", None)
             ):
                 length, block_ids = 0, ()
             else:
-                length, block_ids = self.find(request.request_id, request.all_token_ids, request.num_tokens - 1)
+                length, block_ids = self.find(request.request_id, request.all_token_ids, request.num_tokens - 1, mm=mm)
             if kv_cache_manager.log_stats and kv_cache_manager.prefix_cache_stats is not None:
                 kv_cache_manager.prefix_cache_stats.record(
                     num_tokens=request.num_tokens, num_hits=length, preempted=request.num_preemptions > 0
                 )
             if self.fork_hints and self.max_snapshots and not (
-                request.skip_reading_prefix_cache or request.mm_features or request.lora_request is not None
+                request.skip_reading_prefix_cache or request.lora_request is not None
                 or getattr(request, "cache_salt", None)
             ):
                 # vLLM's block hashes only locate where this prompt leaves another cached prompt
@@ -283,7 +320,7 @@ class PrefixResume:
                 )[1]
                 fork = shared // self.align * self.align
                 if fork > length:
-                    self.want(request.all_token_ids, fork)
+                    self.want(request.all_token_ids, fork, mm=mm)
             if not length:
                 return kv_cache_manager.empty_kv_cache_blocks, 0
             logger.info("Prefix resume: request %s resumes at %d of %d tokens", request.request_id, length,

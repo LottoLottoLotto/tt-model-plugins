@@ -815,9 +815,12 @@ class TTModelRunner:
         }
         """
 
+        from vllm_tt_plugin.prefix_resume import REGISTRY, mm_items
+
         multi_modal_kwargs: dict[str, Any] = {
             "pixel_values": [],
             "image_grid_thw": [],
+            "mm_keys": [],
         }
 
         if req_indices is None:
@@ -831,6 +834,7 @@ class TTModelRunner:
             if not req_state.mm_features:
                 multi_modal_kwargs["pixel_values"].append(None)
                 multi_modal_kwargs["image_grid_thw"].append(None)
+                multi_modal_kwargs["mm_keys"].append(())
                 continue
 
             pv_array: list[torch.Tensor | None] = []
@@ -849,6 +853,9 @@ class TTModelRunner:
 
             multi_modal_kwargs["pixel_values"].append(pv_array)
             multi_modal_kwargs["image_grid_thw"].append(image_grid_thw_array)
+            multi_modal_kwargs["mm_keys"].append(
+                mm_items(req_state.mm_features, REGISTRY.mm_min_pixels, REGISTRY.mm_max_pixels)
+            )
 
         return multi_modal_kwargs
 
@@ -1492,6 +1499,7 @@ class TTModelRunner:
         row_req_ids = [input_batch.req_ids[i] for i in req_indices]
         if is_prompt:
             prefill_empty_slots = self._alloc_prefill_state_slots(row_req_ids)
+            self._prefill_step_req_ids = list(row_req_ids)
             slot_remap = None
         else:
             prefill_empty_slots = None
@@ -2343,17 +2351,22 @@ class TTModelRunner:
             multi_modal_kwargs: dict[str, Any] = {
                 "pixel_values": [],
                 "image_grid_thw": [],
+                "mm_keys": [],
             }
             pixel_values = []
             image_grid_thw = []
+            mm_keys = []
             for mi in inputs:
                 if mi is not None:
                     for pv in mi.multi_modal_kwargs["pixel_values"]:
                         pixel_values.append(pv)
                     for ig in mi.multi_modal_kwargs["image_grid_thw"]:
                         image_grid_thw.append(ig)
+                    for mk in mi.multi_modal_kwargs.get("mm_keys", []):
+                        mm_keys.append(mk)
             multi_modal_kwargs["pixel_values"] = pixel_values
             multi_modal_kwargs["image_grid_thw"] = image_grid_thw
+            multi_modal_kwargs["mm_keys"] = mm_keys
         else:
             multi_modal_kwargs = {}
 
@@ -3161,10 +3174,38 @@ class TTModelRunner:
         }
         from vllm_tt_plugin.prefix_resume import REGISTRY
 
-        if REGISTRY.active and model_input.intermediate_prefill_mask is not None:
+        if model_input.intermediate_prefill_mask is not None:
             rows = int(model_input.unpadded_batch_size)
-            kwargs["prefill_request_ids"] = list(self.input_batch.req_ids[:rows])
-            kwargs["prefill_final_rows"] = (~model_input.intermediate_prefill_mask[:rows]).tolist()
+            step_rids = getattr(self, "_prefill_step_req_ids", None)
+            if step_rids is not None and len(step_rids) == rows:
+                req_ids_r = list(step_rids)
+            else:
+                req_ids_r = list(self.input_batch.req_ids[:rows])
+            final_rows_r = (~model_input.intermediate_prefill_mask[:rows]).tolist()
+            if REGISTRY.active:
+                kwargs["prefill_request_ids"] = req_ids_r
+                kwargs["prefill_final_rows"] = final_rows_r
+            else:
+                kwargs["prefill_final_rows"] = final_rows_r
+            next_toks = []
+            full_toks_mm = []
+            has_any_mm = False
+            for u in range(rows):
+                nt = None
+                rs = self.requests.get(req_ids_r[u])
+                if not final_rows_r[u]:
+                    pl = int(model_input.prompt_lens[u])
+                    if rs is not None and pl < len(rs.prompt_token_ids):
+                        nt = int(rs.prompt_token_ids[pl])
+                next_toks.append(nt)
+                if rs is not None and rs.mm_features:
+                    full_toks_mm.append(rs.prompt_token_ids)
+                    has_any_mm = True
+                else:
+                    full_toks_mm.append(None)
+            kwargs["prefill_next_tokens"] = next_toks
+            if has_any_mm:
+                kwargs["prefill_full_token_ids"] = full_toks_mm
         # Hybrid attention models route per-layer block tables; the
         # runner already expanded ``block_tables_per_group`` into a
         # per-layer list at submission time when the kv_cache_config has
