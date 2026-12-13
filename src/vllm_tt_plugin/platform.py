@@ -663,7 +663,9 @@ class TTPlatform(Platform):
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         _install_tt_harmony_truncation_patch()
 
-        vllm_config.scheduler_config.disable_chunked_mm_input = True
+        vllm_config.scheduler_config.disable_chunked_mm_input = (
+            os.environ.get("QWEN4_VISION", "0") != "1"
+        )
 
         speculative_config = vllm_config.speculative_config
         if speculative_config is None:
