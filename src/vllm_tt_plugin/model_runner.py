@@ -3889,7 +3889,12 @@ class TTModelRunner:
                     )
                     next_token_ids = sampler_output.sampled_token_ids
                     lp_tensors = sampler_output.logprobs_tensors
-                    if _raw_logits_g is not None and _row_seeds is not None and _row_positions is not None:
+                    if (
+                        _raw_logits_g is not None
+                        and grammar_bitmask is None
+                        and _row_seeds is not None
+                        and _row_positions is not None
+                    ):
                         from collections import Counter
                         from models.demos.blackhole.qwen4.sampled_mtp import (
                             SAMPLING_EPS,
@@ -3912,7 +3917,8 @@ class TTModelRunner:
                                 g_logits = lp_proc.apply(g_logits)
                         V_g = int(g_logits.shape[-1])
                         replaced_any = False
-                        next_tok_list = next_token_ids.tolist()
+                        next_tok_shape = next_token_ids.shape
+                        next_tok_list = next_token_ids.reshape(-1).tolist()
                         for r_i in range(sz):
                             t_r = float(temperature[r_i].item())
                             if t_r < SAMPLING_EPS:
@@ -3941,11 +3947,13 @@ class TTModelRunner:
                             next_tok_list[r_i] = int(tok_g)
                             replaced_any = True
                         if replaced_any:
-                            next_token_ids = torch.tensor(next_tok_list, dtype=next_token_ids.dtype, device=next_token_ids.device)
+                            next_token_ids = torch.tensor(
+                                next_tok_list, dtype=next_token_ids.dtype, device=next_token_ids.device
+                            ).reshape(next_tok_shape)
                             if rank_max_num_logprobs is not None:
                                 raw_lp = self.host_sampler.compute_logprobs(_raw_logits_g)
                                 lp_tensors = self.host_sampler.gather_logprobs(
-                                    raw_lp, rank_max_num_logprobs, token_ids=next_token_ids.to(torch.int64)
+                                    raw_lp, rank_max_num_logprobs, token_ids=next_token_ids.reshape(-1).to(torch.int64)
                                 )
                     # Capture logprobs for this DP rank
                     logprobs_per_dp.append(lp_tensors)
