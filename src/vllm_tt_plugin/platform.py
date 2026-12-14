@@ -665,7 +665,13 @@ class TTPlatform(Platform):
 
         vllm_config.scheduler_config.disable_chunked_mm_input = (
             os.environ.get("QWEN4_VISION", "0") != "1"
+            and os.environ.get("QWEN4_VIDEO", "0") != "1"
         )
+        if os.environ.get("QWEN4_VIDEO", "0") == "1":
+            os.environ.setdefault("VLLM_VIDEO_LOADER_BACKEND", "qwen4_safe")
+            from models.demos.blackhole.qwen4.video_io import install_video_safety_hooks
+
+            install_video_safety_hooks()
 
         speculative_config = vllm_config.speculative_config
         if speculative_config is None:

@@ -777,9 +777,9 @@ class TTModelRunner:
         self.input_batch.refresh_logitsprocs()
 
     def _validate_mm_feature(self, mm_feature: MultiModalFeatureSpec) -> None:
-        """Validate the multimodal feature is an image."""
-        if mm_feature.modality != "image":
-            raise NotImplementedError("Only images are supported for now")
+        """Validate the multimodal feature is an image or video."""
+        if mm_feature.modality not in ("image", "video"):
+            raise NotImplementedError(f"Unsupported modality: {mm_feature.modality!r}")
 
     def _gather_multi_modal_inputs(
         self, req_indices: list[int] | None = None
@@ -820,6 +820,7 @@ class TTModelRunner:
         multi_modal_kwargs: dict[str, Any] = {
             "pixel_values": [],
             "image_grid_thw": [],
+            "mm_modalities": [],
             "mm_keys": [],
         }
 
@@ -834,27 +835,48 @@ class TTModelRunner:
             if not req_state.mm_features:
                 multi_modal_kwargs["pixel_values"].append(None)
                 multi_modal_kwargs["image_grid_thw"].append(None)
+                multi_modal_kwargs["mm_modalities"].append(None)
                 multi_modal_kwargs["mm_keys"].append(())
                 continue
 
             pv_array: list[torch.Tensor | None] = []
-            image_grid_thw_array: list[torch.Tensor | None] = []
+            grid_thw_array: list[torch.Tensor | None] = []
+            mod_array: list[str] = []
             for mm_feature in req_state.mm_features:
                 self._validate_mm_feature(mm_feature)
+                mod = str(mm_feature.modality)
+                mod_array.append(mod)
                 item = mm_feature.data
                 if item is None:
                     pv_array.append(None)
-                    image_grid_thw_array.append(None)
+                    grid_thw_array.append(None)
                     continue
-                pv_array.append(item["pixel_values"].data)
-                image_grid_thw_array.append(
-                    item["image_grid_thw"].data if "image_grid_thw" in item else None
-                )
+                if mod == "video":
+                    pv_array.append(
+                        item["pixel_values_videos"].data
+                        if "pixel_values_videos" in item
+                        else (item["pixel_values"].data if "pixel_values" in item else None)
+                    )
+                    grid_thw_array.append(
+                        item["video_grid_thw"].data if "video_grid_thw" in item else None
+                    )
+                else:
+                    pv_array.append(item["pixel_values"].data)
+                    grid_thw_array.append(
+                        item["image_grid_thw"].data if "image_grid_thw" in item else None
+                    )
 
             multi_modal_kwargs["pixel_values"].append(pv_array)
-            multi_modal_kwargs["image_grid_thw"].append(image_grid_thw_array)
+            multi_modal_kwargs["image_grid_thw"].append(grid_thw_array)
+            multi_modal_kwargs["mm_modalities"].append(mod_array)
             multi_modal_kwargs["mm_keys"].append(
-                mm_items(req_state.mm_features, REGISTRY.mm_min_pixels, REGISTRY.mm_max_pixels)
+                mm_items(
+                    req_state.mm_features,
+                    REGISTRY.mm_min_pixels,
+                    REGISTRY.mm_max_pixels,
+                    REGISTRY.video_min_pixels,
+                    REGISTRY.video_max_pixels,
+                )
             )
 
         return multi_modal_kwargs
@@ -3696,6 +3718,30 @@ class TTModelRunner:
 
                 _t_samp0 = time.perf_counter()
                 _fast_tok = None
+                _q4_gumbel = (
+                    hasattr(self.model, "try_fast_sample_topk")
+                    and os.environ.get("QWEN4_GUMBEL_SAMPLING", "1") == "1"
+                )
+                _row_seeds: list[int] | None = None
+                _row_positions: list[int] | None = None
+                if _q4_gumbel:
+                    _seed_raw = _take(sampling_params.seed).tolist()
+                    _row_seeds = [
+                        (int(s) if int(s) != SEED_NONE_SENTINEL else int.from_bytes(os.urandom(8), "little"))
+                        for s in _seed_raw
+                    ]
+                    if is_decode:
+                        _pos_arr = model_input.input_positions
+                        _row_positions = []
+                        for r in range(sz):
+                            _pv = _pos_arr[start + r]
+                            if isinstance(_pv, (list, tuple)) or (hasattr(_pv, "ndim") and _pv.ndim >= 1):
+                                _pv = _pv[-1]
+                            _row_positions.append(int(_pv))
+                    else:
+                        _pl = model_input.prompt_lens
+                        _row_positions = [int(_pl[start + r]) - 1 for r in range(sz)]
+
                 if (
                     is_decode
                     and sz >= 1
@@ -3720,6 +3766,8 @@ class TTModelRunner:
                         bad_words_token_ids=bad_words_token_ids,
                         logitsprocs=logitsprocs,
                         generators=generators,
+                        seeds=_row_seeds,
+                        positions=_row_positions,
                     )
                     if _fast_tok is None:
                         logits = self.model.materialize_last_full_logits()
@@ -3834,13 +3882,73 @@ class TTModelRunner:
                         logitsprocs=logitsprocs,
                     )
 
+                    _raw_logits_g = logits.float().clone() if (_q4_gumbel and not all_greedy) else None
                     sampler_output = self.host_sampler(
                         logits=logits,
                         sampling_metadata=sampling_metadata,
                     )
                     next_token_ids = sampler_output.sampled_token_ids
+                    lp_tensors = sampler_output.logprobs_tensors
+                    if _raw_logits_g is not None and _row_seeds is not None and _row_positions is not None:
+                        from collections import Counter
+                        from models.demos.blackhole.qwen4.sampled_mtp import (
+                            SAMPLING_EPS,
+                            SamplingSpec,
+                            sample_gumbel_exact_from_raw,
+                        )
+                        # Apply logitsprocs / allowed_token_ids / bad_words onto unpenalized float32 copy
+                        g_logits = _raw_logits_g.clone()
+                        if allowed_token_ids_mask is not None:
+                            g_logits.masked_fill_(allowed_token_ids_mask, float("-inf"))
+                        if bad_words_token_ids:
+                            for r_i, bw in bad_words_token_ids.items():
+                                for seq_bw in bw:
+                                    if len(seq_bw) == 1:
+                                        g_logits[r_i, seq_bw[0]] = float("-inf")
+                        if logitsprocs is not None:
+                            for lp_proc in getattr(logitsprocs, "non_argmax_invariant", ()):
+                                g_logits = lp_proc.apply(g_logits)
+                            for lp_proc in getattr(logitsprocs, "argmax_invariant", ()):
+                                g_logits = lp_proc.apply(g_logits)
+                        V_g = int(g_logits.shape[-1])
+                        replaced_any = False
+                        next_tok_list = next_token_ids.tolist()
+                        for r_i in range(sz):
+                            t_r = float(temperature[r_i].item())
+                            if t_r < SAMPLING_EPS:
+                                continue
+                            rep_r = float(repetition_penalty[r_i].item()) if not no_penalties else 1.0
+                            pres_r = float(presence_penalty[r_i].item()) if not no_penalties else 0.0
+                            freq_r = float(frequency_penalty[r_i].item()) if not no_penalties else 0.0
+                            r_spec = SamplingSpec(
+                                temperature=t_r,
+                                top_k=int(top_k[r_i].item()),
+                                top_p=float(top_p[r_i].item()),
+                                min_p=0.0,
+                                repetition_penalty=rep_r,
+                                presence_penalty=pres_r,
+                                frequency_penalty=freq_r,
+                                seed=int(_row_seeds[r_i]),
+                            )
+                            p_set_r = None
+                            if rep_r != 1.0 and prompt_token_ids is not None:
+                                p_set_r = {int(x) for x in prompt_token_ids[r_i].tolist() if 0 <= int(x) < V_g}
+                            o_cnt_r = Counter(output_token_ids[r_i]) if (r_spec.has_penalties and output_token_ids[r_i]) else None
+                            tok_g, _ = sample_gumbel_exact_from_raw(
+                                g_logits[r_i], r_spec, int(_row_positions[r_i]),
+                                prompt_set=p_set_r, output_counts=o_cnt_r, k_cand=64,
+                            )
+                            next_tok_list[r_i] = int(tok_g)
+                            replaced_any = True
+                        if replaced_any:
+                            next_token_ids = torch.tensor(next_tok_list, dtype=next_token_ids.dtype, device=next_token_ids.device)
+                            if rank_max_num_logprobs is not None:
+                                raw_lp = self.host_sampler.compute_logprobs(_raw_logits_g)
+                                lp_tensors = self.host_sampler.gather_logprobs(
+                                    raw_lp, rank_max_num_logprobs, token_ids=next_token_ids.to(torch.int64)
+                                )
                     # Capture logprobs for this DP rank
-                    logprobs_per_dp.append(sampler_output.logprobs_tensors)
+                    logprobs_per_dp.append(lp_tensors)
             else:  # sample on device
                 # Normalize TT sampled tokens to 1D [sz]. Prefill can return [sz]
                 # while decode may return [sz, 1]; downstream logprobs packing

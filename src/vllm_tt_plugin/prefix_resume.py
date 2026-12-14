@@ -36,9 +36,16 @@ from vllm_tt_plugin.logger import init_tt_logger
 logger = init_tt_logger(__name__)
 
 
-def mm_items(mm_features, min_pixels: int = 0, max_pixels: int = 0) -> tuple[tuple, ...]:
+def mm_items(
+    mm_features,
+    min_pixels: int = 0,
+    max_pixels: int = 0,
+    video_min_pixels: int = 0,
+    video_max_pixels: int = 0,
+) -> tuple[tuple, ...]:
     """Extract sorted multimodal item descriptors for prefix-resume keying:
-    ``(offset, length, identifier, min_pixels, max_pixels)``.
+    - image: ``(offset, length, identifier, min_pixels, max_pixels)`` (unchanged from r6)
+    - video: ``(offset, length, identifier, video_min_pixels, video_max_pixels, "video")``
     Uses only fields guaranteed present on both scheduler Request and worker CachedRequestState
     (``feat.data`` is stripped/None on the scheduler side; ``feat.identifier`` is vLLM's content hash)."""
     if not mm_features:
@@ -49,7 +56,11 @@ def mm_items(mm_features, min_pixels: int = 0, max_pixels: int = 0) -> tuple[tup
         off = int(getattr(pos, "offset", 0)) if pos is not None else 0
         length = int(getattr(pos, "length", 0)) if pos is not None else 0
         ident = str(getattr(feat, "identifier", "") or "")
-        out.append((off, length, ident, int(min_pixels), int(max_pixels)))
+        mod = str(getattr(feat, "modality", "image") or "image")
+        if mod == "video":
+            out.append((off, length, ident, int(video_min_pixels), int(video_max_pixels), "video"))
+        else:
+            out.append((off, length, ident, int(min_pixels), int(max_pixels)))
     out.sort()
     return tuple(out)
 
@@ -97,6 +108,8 @@ class PrefixResume:
         self.tower_mode = ""  # vision tower precision/backend mode ("cpu_bf16" / "tt_bfp8")
         self.mm_min_pixels = 0
         self.mm_max_pixels = 0
+        self.video_min_pixels = 0
+        self.video_max_pixels = 0
         self._wanted: OrderedDict[bytes, int] = OrderedDict()  # prefix key -> boundary
         self._on_new_blocks_cb = None  # optional callback(list[int]) when KV blocks are allocated/recycled
         self.stats = {"queries": 0, "hits": 0, "hit_tokens": 0, "query_tokens": 0, "puts": 0,
@@ -113,6 +126,8 @@ class PrefixResume:
         tower_mode: str = "",
         mm_min_pixels: int = 0,
         mm_max_pixels: int = 0,
+        video_min_pixels: int = 0,
+        video_max_pixels: int = 0,
     ) -> None:
         if align <= 0 or block_size <= 0 or align % block_size:
             raise ValueError("resume alignment must be a positive multiple of the KV block size")
@@ -125,6 +140,8 @@ class PrefixResume:
             self.tower_mode = str(tower_mode or "")
             self.mm_min_pixels = int(mm_min_pixels)
             self.mm_max_pixels = int(mm_max_pixels)
+            self.video_min_pixels = int(video_min_pixels)
+            self.video_max_pixels = int(video_max_pixels)
         logger.info(
             "Prefix resume: chunk %d, block %d, max snapshots %d, lookahead %d, tower_mode=%r",
             align, block_size, max_snapshots, self.lookahead_tokens, self.tower_mode,
@@ -294,7 +311,17 @@ class PrefixResume:
             if self.align is None:
                 # The model never configured resume: plain vLLM prefix caching semantics.
                 return vllm_get_computed_blocks(request)
-            mm = mm_items(request.mm_features, self.mm_min_pixels, self.mm_max_pixels) if request.mm_features else ()
+            mm = (
+                mm_items(
+                    request.mm_features,
+                    self.mm_min_pixels,
+                    self.mm_max_pixels,
+                    self.video_min_pixels,
+                    self.video_max_pixels,
+                )
+                if request.mm_features
+                else ()
+            )
             if (
                 request.skip_reading_prefix_cache
                 or request.lora_request is not None
